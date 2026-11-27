@@ -1,0 +1,74 @@
+# Builds LAS Recomp for Android with the Martha's Bay bridge fix (runtime/hle/hooks.c), and puts the APK on a release
+# of this repository. Run it from the Actions tab: "Build patched APK" -> Run workflow.
+name: Build patched APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply the bridge fix (hooks.c)
+        run: |
+          python3 - <<'EOF'
+          p = 'runtime/hle/hooks.c'
+          s = open(p).read()
+          old = 'if (*(const uint64_t *)((const char *)g_ga + hook_field[i]) == site) return (int)i;'
+          new = 'if (GA_AT(hook_field[i]) == site) return (int)i;'
+          if new in s:
+              print('already fixed')
+          else:
+              assert old in s, 'hook_id line not found'
+              open(p, 'w').write(s.replace(old, new))
+              print('fixed')
+          EOF
+          grep -n "GA_AT(hook_field" runtime/hle/hooks.c
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Host tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build zip
+
+      - name: Android NDK 27.2 and CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+
+      - name: App dependencies (FFmpeg, shaderc, SDL3, Vulkan headers, Turnip)
+        run: tools/android/build_deps.sh
+
+      - name: On-phone game code builder (Python, zig, generator kit)
+        run: tools/android/ondevice/build_all.sh
+
+      - name: APK
+        working-directory: android
+        run: ./gradlew assembleRelease -PonDeviceBuild=true -PlasVersionName=1.2.0-bridgefix -PlasVersionCode=121 --no-daemon
+
+      - name: Put the APK on a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk LASRecomp-bridgefix.apk
+          gh release create "bridgefix-${{ github.run_number }}" LASRecomp-bridgefix.apk \
+            --repo "${{ github.repository }}" --title "Bridge fix build ${{ github.run_number }}" \
+            --notes "LAS Recomp Android 1.2.0 + the hooks.c fix (fisherman's boat under the bridge)."
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apk-or-logs
+          path: |
+            LASRecomp-bridgefix.apk
+            build/ondevice/obj/*.log
+          if-no-files-found: ignore
